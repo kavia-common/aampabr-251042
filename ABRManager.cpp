@@ -35,8 +35,32 @@
 #endif
 #endif
 //#define DEBUG_ENABLED 1
-// Loggers
 
+#define PROFILE_IDX_RANGE_CHECK(profileIdx, profileCount) \
+    do { \
+      if (profileIdx >= profileCount) { \
+        sLogger("%s:%d Invalid profileIndex %d exceeds the current profile count %d\n", __FUNCTION__, __LINE__, profileIdx, profileCount); \
+        profileIdx = profileCount - 1; \
+      } \
+    } while(0)
+
+#define PROFILES_EMPTY_CHECK_RET(profileCount, retValue) \
+    do { \
+      if (profileCount == 0) { \
+        sLogger("%s:%d No profiles found\n", __FUNCTION__, __LINE__); \
+        return retValue; \
+      } \
+    } while(0)
+
+#define PROFILES_EMPTY_RANGE_CHECK_RET(currentProfileIndex, profileCount, retValue) \
+    do { \
+      if (profileCount == 0 || currentProfileIndex >= profileCount) { \
+        sLogger("%s:%d No profiles/input profile %d more than profileCount %d\n", __FUNCTION__, __LINE__, currentProfileIndex, profileCount); \
+        return retValue; \
+      } \
+    } while(0)
+
+// Loggers
 /**
  * @brief Max log buffer size
  */
@@ -168,7 +192,8 @@ ABRManager::ABRManager() :
   mAbrProfileChangeUpCount(0),
   mAbrProfileChangeDownCount(0),
   mLowestIframeProfile(INVALID_PROFILE),
-  mDefaultIframeBitrate(0) {
+  mDefaultIframeBitrate(0),
+  mProfileLock() {
 
 }
 
@@ -177,14 +202,12 @@ ABRManager::ABRManager() :
  * the profile whose bitrate >= the default bitrate.
  */
 int ABRManager::getInitialProfileIndex(bool chooseMediumProfile, const std::string& periodId) {
-  int profileCount = getProfileCount();
+
+  std::lock_guard<std::mutex> lock(mProfileLock);
+  int profileCount = getProfileCountUnlocked();
   int desiredProfileIndex = INVALID_PROFILE;
 
-  if (profileCount == 0) {
-    sLogger("%s:%d No profiles found\n",
-       __FUNCTION__, __LINE__);
-    return desiredProfileIndex;
-  }
+  PROFILES_EMPTY_CHECK_RET(profileCount, desiredProfileIndex);
 
   if (chooseMediumProfile && profileCount > 1) {
     // get the mid profile from the sorted list
@@ -226,7 +249,8 @@ void ABRManager::updateProfile() {
     int idx;
   };
 
-  int profileCount = getProfileCount();
+  std::unique_lock<std::mutex> lock(mProfileLock);
+  int profileCount = getProfileCountUnlocked();
   
   struct IframeTrackInfo *iframeTrackInfo = new struct IframeTrackInfo[profileCount];
   bool is4K = false;
@@ -240,6 +264,7 @@ void ABRManager::updateProfile() {
       iframeTrackInfo[iframeTrackIdx].idx = i;
     }
   }
+  lock.unlock();
 
   // Exists iframe track
   if(iframeTrackIdx >= 0) {
@@ -273,7 +298,7 @@ void ABRManager::updateProfile() {
     } else {
       if(is4K) {
         // Get the default profile of 4k video , apply same bandwidth of video to iframe also
-        int desiredProfileIndexNonIframe = getProfileCount() / 2;
+        int desiredProfileIndexNonIframe = profileCount / 2;
         int desiredProfileNonIframeBW = mProfiles[desiredProfileIndexNonIframe].bandwidthBitsPerSecond ;
         mDesiredIframeProfile = mLowestIframeProfile = 0;
         for (int cnt = 0; cnt <= iframeTrackIdx; cnt++) {
@@ -316,11 +341,13 @@ void ABRManager::updateProfile() {
  *  profile index.
  */
 int ABRManager::getBestMatchedProfileIndexByBandWidth(int bandwidth) {
+
+  std::lock_guard<std::mutex> lock(mProfileLock);
   // a) Check if network bandwidth changed from starting bandwidth
   // b) Check if netwwork bandwidth is different from persisted bandwidth( needed for first time reporting)
   // find the profile for the newbandwidth
   int desiredProfileIndex = 0;
-  int profileCount = getProfileCount();
+  int profileCount = getProfileCountUnlocked();
   for (int i = 0; i < profileCount; i++) {
     const ProfileInfo& profile = mProfiles[i];
     if (!profile.isIframeTrack) {
@@ -351,20 +378,15 @@ int ABRManager::getBestMatchedProfileIndexByBandWidth(int bandwidth) {
  *  @brief Ramp down the profile one step to get the profile index of a lower bitrate.
  */
 int ABRManager::getRampedDownProfileIndex(int currentProfileIndex, const std::string& periodId) {
+
+  std::lock_guard<std::mutex> lock(mProfileLock);
   // Clamp the param to avoid overflow
-  int profileCount = getProfileCount();
-  if (currentProfileIndex >= profileCount) {
-    sLogger("%s:%d Invalid currentProfileIndex %d exceeds the current profile count %d\n",
-      __FUNCTION__, __LINE__, currentProfileIndex, profileCount);
-    currentProfileIndex = profileCount - 1;
-  }
+  int profileCount = getProfileCountUnlocked();
+  PROFILE_IDX_RANGE_CHECK(currentProfileIndex, profileCount);
   
   int desiredProfileIndex = currentProfileIndex;
-  if (profileCount == 0) {
-    sLogger("%s:%d No profiles found\n",
-       __FUNCTION__, __LINE__);
-    return desiredProfileIndex;
-  }
+  PROFILES_EMPTY_CHECK_RET(profileCount, desiredProfileIndex);
+
   long currentBandwidth = mProfiles[currentProfileIndex].bandwidthBitsPerSecond;
   SortedBWProfileListIter iter = mSortedBWProfileList[periodId].find(currentBandwidth);
   if (iter == mSortedBWProfileList[periodId].end()) {
@@ -391,16 +413,13 @@ int ABRManager::getRampedDownProfileIndex(int currentProfileIndex, const std::st
  *  @brief Ramp Up the profile one step to get the profile index of a upper bitrate.
  */
 int ABRManager::getRampedUpProfileIndex(int currentProfileIndex, const std::string& periodId) {
-  // Clamp the param to avoid overflow
-  int profileCount = getProfileCount();
-  int desiredProfileIndex = currentProfileIndex;
 
-  if (profileCount == 0 || currentProfileIndex >= profileCount) {
-    sLogger("%s:%d No profiles/input profile %d more than profileCount %d\n",
-      __FUNCTION__, __LINE__, currentProfileIndex, profileCount);
-	return desiredProfileIndex;
-  }
-  
+  std::lock_guard<std::mutex> lock(mProfileLock);
+  // Clamp the param to avoid overflow
+  int profileCount = getProfileCountUnlocked();
+  int desiredProfileIndex = currentProfileIndex;
+  PROFILES_EMPTY_RANGE_CHECK_RET(currentProfileIndex, profileCount, desiredProfileIndex);
+
   long currentBandwidth = mProfiles[currentProfileIndex].bandwidthBitsPerSecond;
   SortedBWProfileListIter iter = mSortedBWProfileList[periodId].find(currentBandwidth);
   if (iter == mSortedBWProfileList[periodId].end()) {
@@ -426,19 +445,16 @@ int ABRManager::getRampedUpProfileIndex(int currentProfileIndex, const std::stri
 /**
  *  @brief Get UserData of profile
  */
-int ABRManager::getUserDataOfProfile(int currentProfileIndex)
-{
-	int userData = -1;
-	int profileCount = getProfileCount();
-	if (profileCount == 0 || currentProfileIndex >= profileCount) {
-		sLogger("%s:%d No profiles/input profile %d more than profileCount %d\n",
-		__FUNCTION__, __LINE__, currentProfileIndex, profileCount);
-	}
-	else
-	{
-		userData = mProfiles[currentProfileIndex].userData;
-	}
-	return userData;
+int ABRManager::getUserDataOfProfile(int currentProfileIndex) {
+
+  std::lock_guard<std::mutex> lock(mProfileLock);
+  int userData = -1;
+  int profileCount = getProfileCountUnlocked();
+
+  PROFILES_EMPTY_RANGE_CHECK_RET(currentProfileIndex, profileCount, userData);
+
+  userData = mProfiles[currentProfileIndex].userData;
+  return userData;
 }
 
 
@@ -446,21 +462,15 @@ int ABRManager::getUserDataOfProfile(int currentProfileIndex)
  *  @brief Check if the bitrate of currentProfileIndex reaches to the lowest.
  */
 bool ABRManager::isProfileIndexBitrateLowest(int currentProfileIndex, const std::string& periodId) {
+
+  std::lock_guard<std::mutex> lock(mProfileLock);
   // Clamp the param to avoid overflow
-  int profileCount = getProfileCount();
-  if (currentProfileIndex >= profileCount) {
-    sLogger("%s:%d Invalid currentProfileIndex %d exceeds the current profile count %d\n",
-      __FUNCTION__, __LINE__, currentProfileIndex, profileCount);
-    currentProfileIndex = profileCount - 1;
-  }
+  int profileCount = getProfileCountUnlocked();
+  PROFILE_IDX_RANGE_CHECK(currentProfileIndex, profileCount);
   
   // If there is no profiles list, then it means `currentProfileIndex` always reaches to
   // the lowest.
-  if (profileCount == 0) {
-    sLogger("%s:%d No profiles found\n",
-       __FUNCTION__, __LINE__);
-    return true;
-  }
+  PROFILES_EMPTY_CHECK_RET(profileCount, true);
 
   long currentBandwidth = mProfiles[currentProfileIndex].bandwidthBitsPerSecond;
   SortedBWProfileListIter iter = mSortedBWProfileList[periodId].find(currentBandwidth);
@@ -473,13 +483,12 @@ bool ABRManager::isProfileIndexBitrateLowest(int currentProfileIndex, const std:
  *         the current bitrate.
  */
 int ABRManager::getProfileIndexByBitrateRampUpOrDown(int currentProfileIndex, long currentBandwidth, long networkBandwidth, int nwConsistencyCnt, const std::string& periodId) {
+
+  std::lock_guard<std::mutex> lock(mProfileLock);
   // Clamp the param to avoid overflow
-  int profileCount = getProfileCount();
-  if (currentProfileIndex >= profileCount) {
-    sLogger("%s:%d Invalid currentProfileIndex %d exceeds the current profile count %d\n",
-      __FUNCTION__, __LINE__, currentProfileIndex, profileCount);
-    currentProfileIndex = profileCount - 1;
-  }
+  int profileCount = getProfileCountUnlocked();
+  PROFILE_IDX_RANGE_CHECK(currentProfileIndex, profileCount);
+
   int desiredProfileIndex = currentProfileIndex;
   if (networkBandwidth == -1) {
     // If the network bandwidth is not available, just reset the profile change up/down count.
@@ -579,18 +588,12 @@ int ABRManager::getProfileIndexByBitrateRampUpOrDown(int currentProfileIndex, lo
  *  @brief Get bandwidth of profile
  */
 long ABRManager::getBandwidthOfProfile(int profileIndex) {
+
+  std::lock_guard<std::mutex> lock(mProfileLock);
   // Clamp the param to avoid overflow
-  int profileCount = getProfileCount();
-  if (profileCount == 0) {
-    sLogger("%s:%d No profiles\n",
-      __FUNCTION__, __LINE__);
-    return 0;
-  }
-  if (profileIndex >= profileCount) {
-    sLogger("%s:%d Invalid currentProfileIndex %d exceeds the current profile count %d\n",
-      __FUNCTION__, __LINE__, profileIndex, profileCount);
-    profileIndex = profileCount - 1;
-  }
+  int profileCount = getProfileCountUnlocked();
+  PROFILES_EMPTY_CHECK_RET(profileCount, 0);
+  PROFILE_IDX_RANGE_CHECK(profileIndex, profileCount);
 
   return mProfiles[profileIndex].bandwidthBitsPerSecond;
 }
@@ -598,24 +601,30 @@ long ABRManager::getBandwidthOfProfile(int profileIndex) {
 /**
  *  @brief Get the index of max bandwidth
  */
-int ABRManager::getMaxBandwidthProfile(const std::string& periodId)
-{
-  int profileCount = getProfileCount();
-  if (profileCount == 0) {
-    sLogger("%s:%d No profiles\n",
-      __FUNCTION__, __LINE__);
-    return 0;
-  }
+int ABRManager::getMaxBandwidthProfile(const std::string& periodId) {
+
+  std::lock_guard<std::mutex> lock(mProfileLock);
+  int profileCount = getProfileCountUnlocked();
+  PROFILES_EMPTY_CHECK_RET(profileCount, 0);
 
   return mSortedBWProfileList[periodId].size()?mSortedBWProfileList[periodId].rbegin()->second:0;
 }
 
 // Getters/Setters
 /**
+ * @fn getProfileCountUnlocked
+ *
+ * @return The number of profiles
+ */
+int ABRManager::getProfileCountUnlocked() const {
+  return static_cast<int>(mProfiles.size());
+}
+/**
  *  @brief Get the number of profiles
  */
-int ABRManager::getProfileCount() const {
-  return static_cast<int>(mProfiles.size());
+int ABRManager::getProfileCount() {
+  std::lock_guard<std::mutex> lock(mProfileLock);
+  return getProfileCountUnlocked();
 }
 
 /**
@@ -644,21 +653,88 @@ int ABRManager::getDesiredIframeProfile() const {
  *  @brief Add new profile info into the manager
  */
 void ABRManager::addProfile(ABRManager::ProfileInfo profile) {
+
+  std::lock_guard<std::mutex> lock(mProfileLock);
   mProfiles.push_back(profile);
-  int profileCount = getProfileCount();
-  if (!mProfiles[profileCount-1].isIframeTrack) {
-	mSortedBWProfileList[mProfiles[profileCount-1].periodId][mProfiles[profileCount-1].bandwidthBitsPerSecond] = profileCount - 1;
+  int profileCount = getProfileCountUnlocked();
+  int idx = profileCount - 1;
+  addSortedBWProfileListUnlocked(mProfiles[idx], idx);
+}
+
+/**
+ * @brief Add new profile info to sorted BW list
+ * @param[in] profileInfo profile info
+ * @param[in] idx profile index in list
+ */
+void ABRManager::addSortedBWProfileListUnlocked(const ABRManager::ProfileInfo &profileInfo, int idx)
+{
+  if (!profileInfo.isIframeTrack) {
+	mSortedBWProfileList[profileInfo.periodId][profileInfo.bandwidthBitsPerSecond] = idx;
 #if defined(DEBUG_ENABLED)
-	sLogger("%s: Period ID: %s\n", __FUNCTION__, mProfiles[profileCount-1].periodId.c_str());
-	sLogger("%s: bw:%ld idx:%d\n", __FUNCTION__, mProfiles[profileCount-1].bandwidthBitsPerSecond, profileCount-1);
+	sLogger("%s: Period ID: %s\n", __FUNCTION__, profileInfo.periodId.c_str());
+	sLogger("%s: bw:%ld idx:%d\n", __FUNCTION__, profileInfo.bandwidthBitsPerSecond, idx);
 #endif
   }
+
+}
+
+/**
+* @fn removeProfiles
+* @param[in] vector of profile bitrates to remove from ABR data
+* @param[in] currentProfileIndex
+* @param[in] period Id empty string by default, Period-Id of profiles
+* @return modified profileIndex
+*/
+int ABRManager::removeProfiles(std::vector<long> profileBPS, int currentProfileIndex, const std::string& periodId) {
+
+  std::lock_guard<std::mutex> lock(mProfileLock);
+  int modifiedProfileIndex = INVALID_PROFILE;
+  int profileCount = getProfileCountUnlocked();
+
+  PROFILES_EMPTY_CHECK_RET(profileCount, modifiedProfileIndex);
+  PROFILE_IDX_RANGE_CHECK(currentProfileIndex, profileCount);
+
+  long currentBandwidth = mProfiles[currentProfileIndex].bandwidthBitsPerSecond;
+  for (auto &profileBWToRemove : profileBPS)
+  {
+    for(auto profile = mProfiles.begin(); profile != mProfiles.end();)
+    {
+      if(profile->periodId == periodId && profile->bandwidthBitsPerSecond == profileBWToRemove) {
+        profile = mProfiles.erase(profile);
+        // We expect only unique BW entries
+        break;
+      } else {
+        profile++;
+      }
+    }
+  }
+#if defined(DEBUG_ENABLED)
+  sLogger("%s:%d profileCount after removing profiles orig:%d and new:%d", __FUNCTION__, __LINE__, profileCount, getProfileCountUnlocked());
+#endif
+
+  mSortedBWProfileList.clear();
+  // Get new profile count
+  profileCount = getProfileCountUnlocked();
+  for(int idx = 0; idx < profileCount; idx++) {
+    addSortedBWProfileListUnlocked(mProfiles[idx], idx);
+    if(currentBandwidth == mProfiles[idx].bandwidthBitsPerSecond) {
+      modifiedProfileIndex = idx;
+    }
+  }
+
+  if (modifiedProfileIndex == INVALID_PROFILE) {
+    sLogger("%s:%d Unable to find the currentProfileIndex in the modified profiles, currentProfileIndex:%d currBW:%ld period ID:%s\n",
+      __FUNCTION__, __LINE__, currentProfileIndex, currentBandwidth, periodId.c_str());
+  }
+  return modifiedProfileIndex;
 }
 
 /**
  *  @brief Clear profiles
  */
 void ABRManager::clearProfiles() {
+
+  std::lock_guard<std::mutex> lock(mProfileLock);
   mProfiles.clear();
   if (mSortedBWProfileList.size()) {
     mSortedBWProfileList.erase(mSortedBWProfileList.begin(),mSortedBWProfileList.end());
@@ -693,7 +769,6 @@ void ABRManager::setLogDirectory(char driveName) {
 /**
  *  @brief Set the default iframe bitrate
  */
-void ABRManager::setDefaultIframeBitrate(long defaultIframeBitrate)
-{
+void ABRManager::setDefaultIframeBitrate(long defaultIframeBitrate) {
   mDefaultIframeBitrate = defaultIframeBitrate;
 }

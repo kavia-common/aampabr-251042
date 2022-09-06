@@ -26,6 +26,7 @@
 #include <map>
 #include <string>
 #include <cstdio>
+#include <mutex>
 
 
 /**
@@ -193,7 +194,7 @@ public:
    * 
    * @return The number of profiles 
    */
-  int getProfileCount() const;
+  int getProfileCount();
 
   /**
    * @fn setDefaultInitBitrate
@@ -227,6 +228,15 @@ public:
    * @return void
    */
   void clearProfiles();
+
+  /**
+   * @fn removeProfiles
+   * @param[in] vector of profile bitrates to remove from ABR data
+   * @param[in] currentProfileIndex
+   * @param[in] period Id empty string by default, Period-Id of profiles
+   * @return modified ProfileIndex
+   */
+  int removeProfiles(std::vector<long> profileBPS, int currentProfileIndex, const std::string& periodId = std::string());
 
   /**
    * @fn setLogger
@@ -275,6 +285,20 @@ public:
    static LoggerFuncType logprintf;
 
 private:
+  /**
+   * @fn getProfileCountUnlocked
+   *
+   * @return The number of profiles
+   */
+  int getProfileCountUnlocked() const;
+
+  /**
+   * @brief Add new profile info to sorted BW list
+   * @param[in] profileInfo profile info
+   * @param[in] idx profile index in list
+   */
+  void addSortedBWProfileListUnlocked(const ABRManager::ProfileInfo &profileInfo, int idx);
+
   /**
    * @brief A list of available profiles.
    */
@@ -360,6 +384,11 @@ private:
    * Used when bitrate ramping up/down
    */
   static const int DEFAULT_ABR_NW_CONSISTENCY_COUNT = 2;
+
+  /**
+   * @brief Mutex for make internal structures thread safe
+   */
+  std::mutex mProfileLock;
 };
 extern void ABRLogger(const char* levelstr,const char* file, int line,const char* fmt, ...);
 #endif
