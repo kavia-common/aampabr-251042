@@ -28,6 +28,8 @@
 #include <cstdio>
 #include <mutex>
 
+typedef long BitsPerSecond;
+#define BITSPERSECOND_FORMAT "ld"
 
 /**
  * @class ABRManager
